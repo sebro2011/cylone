@@ -128,7 +128,24 @@ async function run() {
       check(story.step === 10 && saved(1).step === 5 && saved(2).step === 10, 'Independent saves')
       click('doneMenu')
       click('free')
-      for(let i=1;i<=4;i++) {press('KeyV');cameraSun();check(lens === i%4, 'View ' + i)}
+      check(uniforms.mapsReady.value === 1, 'All embedded textures decoded')
+      for (let i = 1; i <= 4; i++) {
+        press('KeyV')
+        cameraSun()
+        check(lens === i%4 && cabin.rig.visible === (i === 1), 'View ' + i)
+        if (i === 1) {
+          keys.KeyA = true
+          advanceFrame(last + 60)
+          keys.KeyA = false
+          check(cabin.rim.rotation.z > 0, 'Steering wheel follows input')
+        }
+      }
+      press('KeyE')
+      keys.KeyW = keys.ShiftLeft = true
+      move(1/45)
+      check(ride === -1 && player.limbs[0].knee.rotation.x < -.3, 'Running gait')
+      keys.KeyW = keys.ShiftLeft = false
+      press('KeyE')
       check(cars[0].wheels.length === 3, 'Tuk wheels')
       for (const name of fleets) {
         setCar(name)
@@ -147,23 +164,47 @@ async function run() {
       press('KeyG')
       click('sprint')
       check(sprint && !destination, 'Start timed race')
-      keys.KeyW = true
-      // Steer with the regular controls. Use the same fixed steps as the game.
-      for(let i=0;i<2040 && sprint;i++) {
-        let [x,z] = target(), p = loc()
-        const a = Math.atan2(p.x-x,p.z-z)-heading
-        const turn = Math.atan2(Math.sin(a),Math.cos(a))
-        keys.KeyA = turn > .04
-        keys.KeyD = turn < -.04
-        move(1/45)
+      // Steer with the regular controls at the same fixed steps as the game.
+      function driveGates() {
+        keys.KeyW = true
+        for (let i = 0; i < 2040 && sprint; i++) {
+          const [x,z] = target(), p = loc()
+          const a = Math.atan2(p.x-x,p.z-z)-heading
+          const turn = Math.atan2(Math.sin(a),Math.cos(a))
+          keys.KeyA = turn > .04
+          keys.KeyD = turn < -.04
+          move(1/45)
+        }
+        keys.KeyW = keys.KeyA = keys.KeyD = false
       }
+      driveGates()
       check(bestTime > 0 && bestTime < 45, 'Finish sprint')
       check(cars[1].wheels.every(w => Number.isFinite(w.rotation.x) && w.rotation.x !== 0), 'Wheel rotation')
+      press('KeyG')
+      click('nightRun')
+      check(sprint.chase && hour > 23 && !destination, 'Start night pursuit')
+      for (let i = 0; i < 260 && sprint; i++) move(1/45)
+      check(!sprint && !bestEscape && $('toast').textContent.includes('Caught'), 'Patrol catches stationary car')
+      press('KeyG')
+      click('nightRun')
+      advanceFrame(last + 45)
+      check(patrol.unit.visible && sprint.pressure === 0, 'Fresh pursuit on retry')
+      check(!marker.visible, 'Race gates replace the navigation ring')
+      keys.KeyB = true
+      cameraSun()
+      check(camera.position.clone().sub(loc()).dot(new V(Math.sin(heading),0,Math.cos(heading))) < 0, 'Look back')
+      keys.KeyB = false
+      driveGates()
+      cameraSun()
+      check(!sprint && !patrol.unit.visible && bestEscape > 0 && bestEscape < 32, 'Escape patrol')
+      check(Number(localStorage.getItem('ceylon.run')) === bestEscape, 'Separate pursuit record')
+      keys.Space = true
+      for (let i = 0; i < 9; i++) move(1/45)
       click('weather')
       weather.update(3)
       check(uniforms.rain.value > .98, 'Rain transition')
       advanceFrame(last + 65)
-      return {chapters: [saved(1).step,saved(2).step], sprintSeconds: bestTime, cars: flow.length}
+      return {chapters: [saved(1).step,saved(2).step], sprintSeconds: bestTime, pursuitSeconds: bestEscape, cars: flow.length}
     })
     console.log('Colombo', result)
     await page.close()
