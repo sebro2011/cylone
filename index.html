@@ -289,6 +289,126 @@ function decode(str,C=Uint8Array){
  for(let i=0;i<out.length;i++)out[i]=bytes.charCodeAt(i)
  return new C(out.buffer)
 }
+function buildRoadNetwork(){
+ const [roadPos,roadTri,edges]=cityData.roads.map((s,i)=>decode(s,i?Uint16Array:Int16Array))
+ const point=i=>[roadPos[2*i]/20,roadPos[2*i+1]/20]
+ const key=(a,b)=>a<b?a*20000+b:b*20000+a
+ const count=roadTri.length/3,parent=new Int32Array(count)
+ for(let i=0;i<count;i++)parent[i]=i
+ function find(a){while(parent[a]!==a){parent[a]=parent[parent[a]];a=parent[a]}return a}
+ function union(a,b){a=find(a);b=find(b);if(a!==b)parent[b]=a}
+ const edgeMap=new Map()
+ for(let t=0;t<count;t++){
+  const v=[roadTri[t*3],roadTri[t*3+1],roadTri[t*3+2]]
+  for(const [a,b] of [[v[0],v[1]],[v[1],v[2]],[v[2],v[0]]]){
+   const k=key(a,b),old=edgeMap.get(k)
+   if(old)union(old.t,t);else edgeMap.set(k,{t,a,b})
+  }
+ }
+ const compTriangles=new Map(),compEdges=new Map()
+ for(let t=0;t<count;t++){
+  const root=find(t)
+  if(!compTriangles.has(root))compTriangles.set(root,[])
+  compTriangles.get(root).push(t)
+ }
+ for(let i=0;i<edges.length;i+=2){
+  const a=edges[i],b=edges[i+1],e=edgeMap.get(key(a,b))
+  if(!e)continue
+  const root=find(e.t)
+  if(!compEdges.has(root))compEdges.set(root,[])
+  compEdges.get(root).push([a,b])
+ }
+ const distance=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1])
+ const direction=(a,b)=>{const dx=b[0]-a[0],dz=b[1]-a[1],l=Math.hypot(dx,dz)||1;return [dx/l,dz/l,l]}
+ const roads=[]
+ for(const [root,list] of compEdges){
+  const triangles=compTriangles.get(root)||[]
+  if(triangles.length<2||triangles.length%2)continue
+  const adj=new Map()
+  for(const [a,b] of list){
+   if(!adj.has(a))adj.set(a,[]);if(!adj.has(b))adj.set(b,[])
+   adj.get(a).push(b);adj.get(b).push(a)
+  }
+  let valid=true
+  for(const n of adj.values())if(n.length!==2){valid=false;break}
+  if(!valid)continue
+  const used=new Set(),start=list[0][0];let cur=list[0][1]
+  const loop=[start,cur];used.add(key(start,cur))
+  while(cur!==start){
+   let next=-1
+   for(const n of adj.get(cur)||[])if(!used.has(key(cur,n))){next=n;break}
+   if(next<0)break
+   used.add(key(cur,next));loop.push(next);cur=next
+  }
+  if(cur!==start||used.size!==list.length||loop[0]!==loop[loop.length-1])continue
+  loop.pop()
+  const L=loop.length
+  if(L%2||L!==list.length||L!==triangles.length+2)continue
+  const N=L/2;let best=null
+  for(let r=0;r<L;r++){
+   const pairs=[],widths=[],centers=[]
+   let bad=false
+   for(let k=0;k<N;k++){
+    const a=loop[(r+k)%L],b=loop[(r+L-1-k)%L],pa=point(a),pb=point(b),w=distance(pa,pb)
+    if(w<2.5||w>48){bad=true;break}
+    pairs.push([a,b]);widths.push(w);centers.push([(pa[0]+pb[0])*.5,(pa[1]+pb[1])*.5])
+   }
+   if(bad)continue
+   let align=0,maxLength=0
+   for(let k=0;k<N;k++){
+    const tangent=direction(centers[Math.max(0,k-1)],centers[Math.min(N-1,k+1)])
+    const cross=direction(point(pairs[k][1]),point(pairs[k][0]))
+    align+=Math.abs(tangent[0]*cross[0]+tangent[1]*cross[1])
+    if(k<N-1)maxLength=Math.max(maxLength,distance(centers[k],centers[k+1]))
+   }
+   align/=N
+   if(align>.52||maxLength>180)continue
+   let widthvar=0
+   for(let k=1;k<N;k++)widthvar+=Math.abs(widths[k]-widths[k-1])/Math.max(widths[k],widths[k-1],1)
+   widthvar/=Math.max(1,N-1)
+   let turn=0
+   for(let k=1;k<N-1;k++){
+    const a=direction(centers[k-1],centers[k]),b=direction(centers[k],centers[k+1])
+    turn+=1-(a[0]*b[0]+a[1]*b[1])
+   }
+   turn/=Math.max(1,N-2)
+   const score=align*4+widthvar*.5+turn*.3+Math.max(0,Math.max(...widths)-35)*.01
+   if(!best||score<best.score)best={score,root,triangles,pairs,widths,centers,align,boundary:list}
+  }
+  if(!best)continue
+  best.along=[0]
+  for(let k=1;k<best.centers.length;k++)best.along.push(best.along[k-1]+distance(best.centers[k-1],best.centers[k]))
+  best.length=best.along[best.along.length-1]
+  best.seed=((root*37)%101)/101
+  roads.push(best)
+ }
+ function coordinate(road,x,z){
+  let best=Infinity,along=0,across=0,width=road.widths[0]
+  for(let k=0;k<road.centers.length-1;k++){
+   const a=road.centers[k],b=road.centers[k+1],dx=b[0]-a[0],dz=b[1]-a[1],l2=dx*dx+dz*dz||1
+   const t=Math.max(0,Math.min(1,((x-a[0])*dx+(z-a[1])*dz)/l2))
+   const px=a[0]+dx*t,pz=a[1]+dz*t,d2=(x-px)*(x-px)+(z-pz)*(z-pz)
+   if(d2<best){
+    best=d2;along=road.along[k]+Math.sqrt(l2)*t
+    const l=Math.sqrt(l2);across=(x-px)*(-dz/l)+(z-pz)*(dx/l)
+    width=road.widths[k]+(road.widths[k+1]-road.widths[k])*t
+   }
+  }
+  return [along,across,width,road.seed]
+ }
+ const attrs=new Map()
+ for(const road of roads)for(const t of road.triangles){
+  // Keep all three vertices of a triangle on the same road. Shared vertices
+  // at junctions must not silently turn one triangle into the fallback shader.
+  const values=[]
+  for(let q=0;q<3;q++){
+   const [x,z]=point(roadTri[t*3+q]);values.push(coordinate(road,x,z))
+  }
+  attrs.set(t,values)
+ }
+ return {roads,attrs,point}
+}
+
 function loadColombo(T,models){
  const grid=new Uint8Array(9000000),graph=decode(cityData.graph)
  let at=0
@@ -315,7 +435,7 @@ function loadColombo(T,models){
    const a=ff[i]*3,b=ff[i+1]*3,c=ff[i+2]*3,seed=ids[ff[i]]
    const x=Math.floor((vv[a]+vv[b]+vv[c])/9600),z=Math.floor((vv[a+2]+vv[b+2]+vv[c+2])/9600)
    const key='blockC'+x+'_'+z
-   if(!bins.has(key))bins.set(key,{positions:[],colors:[],tags:[],normals:[]})
+   if(!bins.has(key))bins.set(key,{positions:[],colors:[],tags:[],normals:[],road:[]})
    const bin=bins.get(key)
    const trunk=kind===6&&Math.max(vv[a+1],vv[b+1],vv[c+1])<140
    const hsh=((x*73856093)^(z*19349663)^(seed*83492791))>>>0
@@ -338,45 +458,106 @@ function loadColombo(T,models){
    for(const k of [a,b,c]){
     bin.positions.push(vv[k]/20,vv[k+1]/20,vv[k+2]/20)
     bin.colors.push(color.r,color.g,color.b);bin.tags.push(tag)
-    bin.normals.push(sn[0],sn[1],sn[2])
+    bin.normals.push(sn[0],sn[1],sn[2]);bin.road.push(0,0,0,0)
    }
   }
  }
- // True road triangles with raised concrete curbs and weathered edge markings.
- const [roadPos,roadTri,edges]=cityData.roads.map((s,i)=>decode(s,i?Uint16Array:Int16Array))
- const point=i=>[roadPos[2*i]/20,roadPos[2*i+1]/20]
- function pave(a,b,c,tag,y,tint){
-  const key="blockR"+Math.floor(a[0]/192)+"_"+Math.floor(a[1]/192)
-  if(!bins.has(key))bins.set(key,{positions:[],colors:[],tags:[],normals:[]})
-  let o=bins.get(key)
-  const col=tint||[.048,.054,.064]
-  for(let [x,z] of [a,b,c]){
-   o.positions.push(x,y,z);o.colors.push(col[0],col[1],col[2]);o.tags.push(tag)
-   o.normals.push(0,1,0)
+  // Road polygons, curbs and centerline paint. The network helper pairs the
+  // offset sides of each clean road strip; ambiguous junctions keep the
+  // procedural asphalt fallback and receive no invented lane markings.
+  const network=buildRoadNetwork(),roadAttrs=network.attrs
+  const roadCaps=new Set(),curbEdges=new Set()
+  for(const road of network.roads)for(const pair of [road.pairs[0],road.pairs[road.pairs.length-1]]){
+   const a=pair[0],b=pair[1];roadCaps.add(a<b?a*20000+b:b*20000+a)
   }
- }
- for(let j=0;j<roadTri.length;j+=3)pave(point(roadTri[j]),point(roadTri[j+1]),point(roadTri[j+2]),11,.009)
- for(let i=0;i<edges.length;i+=2){
-  let [x,z]=point(edges[i]),[b,d]=point(edges[i+1])
-  let len=Math.hypot(b-x,d-z)
-  if(len<.04||len>220)continue
-  const dx=(d-z)*.19/len,dz=(x-b)*.19/len
-  let a=[x-dx,z-dz],e=[b-dx,d-dz],c=[b+dx,d+dz],f=[x+dx,z+dz]
-  pave(a,e,c,3,.031,[.24,.23,.205]);pave(a,c,f,3,.031,[.24,.23,.205])
-  for(let s=0;s<len-1;s+=9.6){
-   const t0=s/len,t1=Math.min(1,(s+3.8)/len)
-   const x0=x+(b-x)*t0,z0=z+(d-z)*t0,x1=x+(b-x)*t1,z1=z+(d-z)*t1
-   const px=(d-z)*.055/len,pz=(x-b)*.055/len
-   let q=[x0-px,z0-pz],r=[x1-px,z1-pz],u=[x1+px,z1+pz],v=[x0+px,z0+pz]
-   pave(q,r,u,2,.037,[.68,.67,.60]);pave(q,u,v,2,.037,[.68,.67,.60])
+  for(const road of network.roads)for(const [a,b] of road.boundary){
+   const k=a<b?a*20000+b:b*20000+a;if(!roadCaps.has(k))curbEdges.add(k)
   }
- }
+  const [,roadTri,edges]=cityData.roads.map((s,i)=>decode(s,i?Uint16Array:Int16Array))
+  const point=network.point
+  function pave(a,b,c,tag,y,tint,attrs){
+   const key="blockR"+Math.floor(a[0]/192)+"_"+Math.floor(a[1]/192)
+   if(!bins.has(key))bins.set(key,{positions:[],colors:[],tags:[],normals:[],road:[]})
+   let o=bins.get(key),col=tint||[.012,.0135,.016]
+   for(let n=0;n<3;n++){
+    const [x,z]=[a,b,c][n],r=attrs?attrs[n]:[0,0,0,0]
+    o.positions.push(x,y,z);o.colors.push(col[0],col[1],col[2]);o.tags.push(tag)
+    o.normals.push(0,1,0);o.road.push(r[0],r[1],r[2],r[3])
+   }
+  }
+  for(let j=0;j<roadTri.length;j+=3){
+   const ids=[roadTri[j],roadTri[j+1],roadTri[j+2]]
+   const attrs=roadAttrs.get(j/3)||null
+   pave(point(ids[0]),point(ids[1]),point(ids[2]),11,.009,null,attrs)
+  }
+  // A curb belongs on a true outer road edge. Where road polygons meet, the
+  // shared edge is internal and must stay flush asphalt. Test the actual road
+  // triangles on both sides of the edge rather than the coarse city mask.
+  const roadCells=new Map(),cellKey=(x,z)=>Math.floor(x/16)+'_'+Math.floor(z/16)
+  const triPoint=t=>point(roadTri[t])
+  for(let t=0;t<roadTri.length;t+=3){
+   const xs=[0,1,2].map(q=>triPoint(t+q)[0]),zs=[0,1,2].map(q=>triPoint(t+q)[1])
+   for(let cx=Math.floor(Math.min(...xs)/16);cx<=Math.floor(Math.max(...xs)/16);cx++)
+    for(let cz=Math.floor(Math.min(...zs)/16);cz<=Math.floor(Math.max(...zs)/16);cz++){
+     const k=cx+'_'+cz;if(!roadCells.has(k))roadCells.set(k,[]);roadCells.get(k).push(t)
+    }
+  }
+  const insideRoad=(x,z)=>{
+   const cx=Math.floor(x/16),cz=Math.floor(z/16)
+   for(let ix=cx-1;ix<=cx+1;ix++)for(let iz=cz-1;iz<=cz+1;iz++){
+    const list=roadCells.get(ix+'_'+iz);if(!list)continue
+    for(const t of list){
+     const a=triPoint(t),b=triPoint(t+1),c=triPoint(t+2)
+     const d1=(x-a[0])*(b[1]-a[1])-(z-a[1])*(b[0]-a[0])
+     const d2=(x-b[0])*(c[1]-b[1])-(z-b[1])*(c[0]-b[0])
+     const d3=(x-c[0])*(a[1]-c[1])-(z-c[1])*(a[0]-c[0])
+     if(!((d1<0||d2<0||d3<0)&&(d1>0||d2>0||d3>0)))return true
+    }
+   }
+   return false
+  }
+  for(let i=0;i<edges.length;i+=2){
+   let [x,z]=point(edges[i]),[b,d]=point(edges[i+1])
+   let len=Math.hypot(b-x,d-z)
+   if(len<.04||len>220)continue
+   const edgeA=edges[i],edgeB=edges[i+1],capKey=edgeA<edgeB?edgeA*20000+edgeB:edgeB*20000+edgeA
+   if(roadCaps.has(capKey)||!curbEdges.has(capKey))continue
+   const mx=(x+b)*.5,mz=(z+d)*.5,nx=(d-z)/len,nz=(x-b)/len
+   if(insideRoad(mx+nx*.85,mz+nz*.85)&&insideRoad(mx-nx*.85,mz-nz*.85))continue
+   const dx=(d-z)*.19/len,dz=(x-b)*.19/len
+   let a=[x-dx,z-dz],e=[b-dx,d-dz],c=[b+dx,d+dz],f=[x+dx,z+dz]
+   pave(a,e,c,3,.031,[.24,.23,.205]);pave(a,c,f,3,.031,[.24,.23,.205])
+  }
+  // Dashed center paint follows the reconstructed centerline, never a curb.
+  for(const road of network.roads){
+   const avg=road.widths.reduce((a,b)=>a+b,0)/road.widths.length
+   if(road.length<24||avg<6.5)continue
+   let segment=0
+   const sample=d=>{
+    while(segment<road.along.length-2&&d>road.along[segment+1])segment++
+    const a=road.centers[segment],b=road.centers[segment+1]
+    const span=road.along[segment+1]-road.along[segment]||1
+    const t=Math.max(0,Math.min(1,(d-road.along[segment])/span))
+    const dx=b[0]-a[0],dz=b[1]-a[1],len=Math.hypot(dx,dz)||1
+    return [a[0]+dx*t,a[1]+dz*t,dx/len,dz/len,road.widths[segment]+(road.widths[segment+1]-road.widths[segment])*t]
+   }
+   for(let d=2;d<road.length-2;d+=9){
+    const a=sample(d),b=sample(Math.min(d+3.4,road.length))
+    const px=-a[3],pz=a[2],half=.065
+    const q=[a[0]+px*half,a[1]+pz*half],r=[b[0]+px*half,b[1]+pz*half]
+    const u=[b[0]-px*half,b[1]-pz*half],v=[a[0]-px*half,a[1]-pz*half]
+    const attr=[d,0,avg,road.seed]
+    pave(q,r,u,2,.041,[.72,.70,.58],[attr,attr,attr]);pave(q,u,v,2,.041,[.72,.70,.58],[attr,attr,attr])
+   }
+  }
+
  for(const [key,bin] of bins){
   let g=new T.BufferGeometry()
   g.setAttribute('position',new T.Float32BufferAttribute(bin.positions,3))
   g.setAttribute('color',new T.Float32BufferAttribute(bin.colors,3))
   g.setAttribute('kind',new T.Uint8BufferAttribute(bin.tags,1))
   g.setAttribute('normal',new T.Float32BufferAttribute(bin.normals,3))
+  g.setAttribute('roadInfo',new T.Float32BufferAttribute(bin.road,4))
   g.computeBoundingSphere();models[key]=g
  }
  let floor=new T.PlaneGeometry(3000,3000,16,16)
@@ -384,6 +565,7 @@ function loadColombo(T,models){
  const n=floor.attributes.position.count
  floor.setAttribute('color',new T.Float32BufferAttribute(new Float32Array(n*3).fill(1),3))
  floor.setAttribute('kind',new T.Uint8BufferAttribute(new Uint8Array(n).fill(10),1))
+ floor.setAttribute('roadInfo',new T.Float32BufferAttribute(new Float32Array(n*4),4))
  models.district=floor
  function tag(x,z){return grid[Math.floor(z+1500)*3000+Math.floor(x+1500)]}
  const lights=[],used=new Set()
@@ -465,7 +647,7 @@ function buildPalms(T,models,palms){
  const trunk=new T.BufferGeometry()
  trunk.setAttribute('position',new T.Float32BufferAttribute(pos,3))
  trunk.setAttribute('color',new T.Float32BufferAttribute(col,3))
- trunk.setAttribute('kind',new T.Uint8BufferAttribute(kind,1));trunk.computeVertexNormals()
+ trunk.setAttribute('kind',new T.Uint8BufferAttribute(kind,1));trunk.setAttribute('roadInfo',new T.Float32BufferAttribute(new Float32Array(trunk.attributes.position.count*4),4));trunk.computeVertexNormals()
  pos.length=col.length=kind.length=0
  // Arched feather fronds with staggered leaflets.
  const fronds=10,steps=5,green=[0x31682f,0x3b7435,0x4a833c,0x2d5e2c]
@@ -486,7 +668,7 @@ function buildPalms(T,models,palms){
  const crown=new T.BufferGeometry()
  crown.setAttribute('position',new T.Float32BufferAttribute(pos,3))
  crown.setAttribute('color',new T.Float32BufferAttribute(col,3))
- crown.setAttribute('kind',new T.Uint8BufferAttribute(kind,1));crown.computeVertexNormals()
+ crown.setAttribute('kind',new T.Uint8BufferAttribute(kind,1));crown.setAttribute('roadInfo',new T.Float32BufferAttribute(new Float32Array(crown.attributes.position.count*4),4));crown.computeVertexNormals()
  models.palmTrunk=trunk;models.palmCrown=crown
 }
 
@@ -1370,13 +1552,38 @@ function lightKit(T,scene,solids,trees,lights){
   return mix(vec3(.095,.132,.214),mix(vec3(.797,.878,.948),vec3(1.,.726,.511),warm),day);
  }
  `
+const asphaltGLSL=`
+vec4 asphaltSurface(vec3 base,vec2 p,float along,float across,float width,float seed,float nearD,float valid){
+ float fine=texture2D(grain,p*.235).r-.5;
+ float macro=noise2(p*.78)-.5;
+ float grainy=noise2(p*5.4)-.5;
+ float grit=texture2D(grain,p*4.7).r-.5;
+ float micro=texture2D(grain,p*13.1).r-.5;
+ float speck=step(.88,texture2D(grain,p*8.3).r);
+ float tarPatch=smoothstep(.68,.82,noise2(p*.16+vec2(2.3,5.1)));
+ float damp=smoothstep(.70,.86,noise2(p*.105+vec2(7.1,3.7)));
+ float puddle=smoothstep(.84,.94,noise2(p*.23+vec2(4.9,8.3)));
+ float crackMask=smoothstep(.58,.76,noise2(p*.09+vec2(1.7,6.2)));
+ float crackLine=1.-smoothstep(.008,.026,abs(noise2(p*.43+vec2(5.4,2.8))-.5));
+ float crack=crackLine*crackMask*nearD;
+ float seam=(1.-smoothstep(.012,.035,abs(fract(along/8.)-.5)))*valid*nearD;
+ float lane=abs(across),tireX=(lane-width*.23)/.52;
+ float tire=valid*nearD*exp(-tireX*tireX);
+ float edge=valid*nearD*smoothstep(width*.32,width*.5,lane);
+ float value=1.+fine*.28+grainy*.18+macro*.16+grit*.34+micro*.18+speck*.055;
+ value-=tarPatch*.12+crack*.20+seam*.12+tire*.045+edge*.055+damp*.08+puddle*.12;
+ base*=.96+.08*noise2(p*.19);
+ float rough=.88+macro*.06+tarPatch*.05+crack*.06-seam*.08-tire*.16-damp*.42-puddle*.58;
+ return vec4(base*clamp(value,.55,1.35),clamp(rough,.18,.98));
+}
+`
  // Physically based surfaces: albedo, roughness, metalness and emissive are
  // derived per surface kind, with procedural micro-relief and sky reflections.
  const surface=new T.MeshStandardMaterial({vertexColors:true,roughness:.85,metalness:0,envMapIntensity:.9})
  surface.onBeforeCompile=shader=>{
   Object.assign(shader.uniforms,uniforms)
-  shader.vertexShader='varying vec3 wp,wn;varying float tag;attribute float kind;uniform float seconds;\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
-  tag=kind;
+  shader.vertexShader='varying vec3 wp,wn;varying float tag;attribute float kind;attribute vec4 roadInfo;varying vec4 road;uniform float seconds;\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+  tag=kind;road=roadInfo;
   vec4 wp4=vec4(transformed,1.);vec3 wn3=normal;
   #ifdef USE_INSTANCING
    wp4=instanceMatrix*wp4;wn3=mat3(instanceMatrix)*wn3;
@@ -1387,7 +1594,7 @@ function lightKit(T,scene,solids,trees,lights){
    transformed.x+=sway*.027*max(0.,transformed.y-2.5);
    transformed.z+=sway*.018*max(0.,transformed.y-2.5);
   }`)
-  shader.fragmentShader=common+'uniform sampler2D bake,ids; varying vec3 wp,wn;varying float tag;\nfloat gRough=1.;float gMetal=0.;\n'+shader.fragmentShader
+  shader.fragmentShader=common+'uniform sampler2D bake,ids; varying vec3 wp,wn;varying float tag;varying vec4 road;\nfloat gRough=1.;float gMetal=0.;\n'+asphaltGLSL+'\n'+shader.fragmentShader
    .replace('#include <color_fragment>',`#include <color_fragment>
   vec3 N=normalize(wn),V=normalize(cameraPosition-wp);
   vec2 uv=abs(N.y)>.65?wp.xz:(abs(N.x)>.65?wp.zy:wp.xy);
@@ -1407,19 +1614,14 @@ function lightKit(T,scene,solids,trees,lights){
    diffuseColor.rgb*=.84+.16*smoothstep(0.,2.4,h);
    gRough=.74;
   }else if(tag<1.5||(tag>10.5&&tag<11.5)){
-   // Asphalt: worn tyre lanes, aggregate, repaired seams and subtle tar patches.
-   vec2 crossRoad=abs(mod(wp.xz+vec2(27.,28.),vec2(54.,56.))-vec2(27.,28.));
-   float axis=min(crossRoad.x,crossRoad.y);
-   float line=min(abs(axis-2.35),abs(axis-4.87));
-   float trail=1.-smoothstep(.1,.63,abs(line-.66+macro*.091));
-   vec2 tile=fract((uv+macro*.082+grainy*.025)/vec2(6.3,11.4));
-   float seam=1.-smoothstep(.0006,.0031,min(abs(tile.x-.5),abs(tile.y-.5)));
-   float tarPatch=smoothstep(.62,.78,noise2(uv*.21+vec2(2.3,5.1)));
-   float value=1.+fine*.44+grainy*.24+macro*.26-.13*trail-.27*seam*nearD-.13*tarPatch;
-   diffuseColor.rgb*=value*(1.-.34*smoothstep(5.6,7.,axis));
-   gRough=clamp(.86+macro*.1+tarPatch*.09,0.65,.98);gMetal=0.;
-   totalEmissiveRadiance+=day*lightTint*(.036+fine*.02)*spec*(.6+macro);
-   totalEmissiveRadiance+=pow(1.-max(V.y,0.),5.)*.022*vec3(.62,.82,1.)*day;
+   // Asphalt with road-local tyre polish, aggregate, cracks and damp repairs.
+   float valid=step(.1,road.z);
+   float along=valid*road.x+(1.-valid)*dot(wp.xz,vec2(.17,.11));
+   float across=valid*road.y,width=valid*road.z+(1.-valid)*7.,seed=valid*road.w+.17;
+   vec4 asphalt=asphaltSurface(diffuseColor.rgb,uv,along,across,width,seed,nearD,valid);
+   diffuseColor.rgb=asphalt.rgb;gRough=asphalt.a;gMetal=0.;
+   totalEmissiveRadiance+=day*lightTint*spec*.026;
+   totalEmissiveRadiance+=pow(1.-max(V.y,0.),5.)*.012*vec3(.62,.82,1.)*day;
   }else if(tag<2.5){
    float wear=clamp(.83+fine*.42+grainy*.18+macro*.11,.25,1.);
    diffuseColor.rgb*=wear;gRough=.82;
@@ -1502,9 +1704,9 @@ function lightKit(T,scene,solids,trees,lights){
    vec3 pigment=vec3(.115,.102,.078);
    float dust=1.+fine*.33+macro*.24+grainy*.13;
    if(type==12.){
-    // Roads from the city mask: dark weathered asphalt with aggregate and wear.
-    pigment=vec3(.048,.053,.062)*(1.+fine*.48+grainy*.26+macro*.24);
-    gRough=.87;
+    // The district fallback uses the same asphalt response as road meshes.
+    vec4 asphalt=asphaltSurface(pigment,wp.xz,dot(wp.xz,vec2(.17,.11)),0.,7.,.17,nearD,0.);
+    pigment=asphalt.rgb;gRough=asphalt.a;dust=1.;
    }else if(type==16.){
     vec2 slab=fract((wp.xz+macro*.03)/vec2(3.2,3.2));
     float joint=1.-smoothstep(.012,.026,min(min(slab.x,1.-slab.x),min(slab.y,1.-slab.y)));
@@ -1575,6 +1777,55 @@ function lightKit(T,scene,solids,trees,lights){
    normal=normalize(abs(det)*normal-grad*((tag<1.5||(tag>10.5&&tag<11.5))?.035:.006));
   }`)
  }
+ // Colombo road meshes use a small dedicated shader. Keeping their three
+ // surface types out of the general material's large branch chain avoids
+ // derivative and branch artifacts on overlapping road strips.
+ const roadSurface=new T.MeshStandardMaterial({vertexColors:true,roughness:.85,metalness:0,envMapIntensity:.9})
+ roadSurface.onBeforeCompile=shader=>{
+  Object.assign(shader.uniforms,uniforms)
+  shader.vertexShader='varying vec3 wp,wn;varying float tag;varying vec4 road;attribute float kind;attribute vec4 roadInfo;\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+   tag=kind;road=roadInfo;
+   vec4 roadWorld=vec4(transformed,1.);vec3 roadNormal=normal;
+   #ifdef USE_INSTANCING
+    roadWorld=instanceMatrix*roadWorld;roadNormal=mat3(instanceMatrix)*roadNormal;
+   #endif
+   wp=(modelMatrix*roadWorld).xyz;wn=mat3(modelMatrix)*roadNormal;
+  `)
+  shader.fragmentShader=common+'varying vec3 wp,wn;varying float tag;varying vec4 road;\nfloat gRough=.87;float gMetal=0.;\n'+asphaltGLSL+'\n'+shader.fragmentShader
+   .replace('#include <color_fragment>',`#include <color_fragment>
+    vec3 N=normalize(wn),V=normalize(cameraPosition-wp);
+    vec2 uv=wp.xz;
+    float fine=texture2D(grain,uv*.235).r-.5;
+    float macro=noise2(uv*.78)-.5;
+    float grainy=noise2(uv*5.4)-.5;
+    float nearD=1.-smoothstep(35.,125.,distance(cameraPosition,wp));
+    float spec=pow(max(dot(N,normalize(sunVec+V)),0.),26.);
+    vec3 lightTint=mix(vec3(1.,.95,.82),vec3(1.,.61,.34),warm);
+    if(tag>10.5&&tag<11.5){
+     float valid=step(.1,road.z);
+     float along=valid*road.x+(1.-valid)*dot(wp.xz,vec2(.17,.11));
+     float across=valid*road.y,width=valid*road.z+(1.-valid)*7.,seed=valid*road.w+.17;
+     vec4 asphalt=asphaltSurface(diffuseColor.rgb,uv,along,across,width,seed,nearD,valid);
+     diffuseColor.rgb=asphalt.rgb;gRough=asphalt.a;gMetal=0.;
+     totalEmissiveRadiance+=day*lightTint*spec*.026;
+     totalEmissiveRadiance+=pow(1.-max(V.y,0.),5.)*.012*vec3(.62,.82,1.)*day;
+    }else if(tag<2.5){
+     float wear=clamp(.83+fine*.42+grainy*.18+macro*.11,.25,1.);
+     diffuseColor.rgb*=wear;gRough=.82;
+    }else if(tag<3.5){
+     vec2 t=uv*vec2(1.43,2.86);t.x+=mod(floor(t.y),2.)*.5;
+     vec2 f=abs(fract(t)-.5);float tile=noise2(floor(t)+.1);
+     diffuseColor.rgb*=(1.+fine*.22+macro*.17+(tile-.5)*.16)*(1.-nearD*.31*smoothstep(.46,.499,max(f.x,f.y)));
+     diffuseColor.rgb*=.88+.12*smoothstep(0.,3.,wp.y);gRough=.89;
+    }else{
+     diffuseColor.rgb*=1.+fine*.08;gRough=.87;
+    }
+   `)
+   .replace('#include <roughnessmap_fragment>','float roughnessFactor=clamp(gRough,.05,1.);')
+   .replace('#include <metalnessmap_fragment>','float metalnessFactor=clamp(gMetal,0.,1.);')
+ }
+ roadSurface.customProgramCacheKey=()=> 'colombo-road-surface-v1'
+
  const types=new Map()
  const set=(kind,...colors)=>colors.forEach(col=>types.set(col,kind))
  set(1,0x464950);set(2,0xf6bf57,0xf1efdc,0xe5e2d7)
@@ -1593,6 +1844,7 @@ function lightKit(T,scene,solids,trees,lights){
    k[i]=k[i+1]=k[i+2]=types.get(hex)||0
   }
   g.setAttribute('kind',new T.BufferAttribute(k,1))
+  if(!g.attributes.roadInfo)g.setAttribute('roadInfo',new T.Float32BufferAttribute(new Float32Array(colors.count*4),4))
  }
  let sky=new T.Mesh(new T.SphereGeometry(512,32,16),new T.ShaderMaterial({
   side:T.BackSide,depthWrite:false,uniforms,
@@ -1654,7 +1906,7 @@ function lightKit(T,scene,solids,trees,lights){
    float dist=length(cameraPosition-world);
    gl_FragColor=vec4(mix(water,haze(),smoothstep(110.,440.,dist)*.95),1.);
   }`})
- return {uniforms,surface,sky,water,prepare}
+ return {uniforms,surface,roadSurface,sky,water,prepare}
 }
 
 </script><script>
@@ -1930,7 +2182,7 @@ scene.add(amb,sun,sun.target);sun.castShadow=true
 Object.assign(sun.shadow.camera,{left:-96,right:96,top:96,bottom:-96,near:1,far:230})
 sun.shadow.mapSize.set(2048,2048);sun.shadow.bias=-.00022;sun.shadow.normalBias=.024
 const {models,solids,lights,signs,trees,limits,parks,palms,city}=district(T)
-const {uniforms,surface,sky,water,prepare}=lightKit(T,scene,solids,trees,lights)
+const {uniforms,surface,roadSurface,sky,water,prepare}=lightKit(T,scene,solids,trees,lights)
 // Sky-only PMREM environment for realistic reflections on glass, chrome and paint.
 envScene.add(new T.Mesh(new T.SphereGeometry(500,20,10),sky.material))
 try{pmrem=new T.PMREMGenerator(renderer)}catch{}
@@ -1971,9 +2223,18 @@ if(colombo){
 function model(name,parent=scene){
  const geo=models[name]
  if(!geo.attributes.kind)prepare(geo)
- let m=new T.Mesh(geo,name==='sea'?water:surface)
+ if(!geo.attributes.roadInfo)geo.setAttribute('roadInfo',new T.Float32BufferAttribute(new Float32Array(geo.attributes.position.count*4),4))
+ let m=new T.Mesh(geo,name==='sea'?water:name.startsWith('blockR')?roadSurface:surface)
+ if(name==='district'){
+  // A small positive depth bias keeps the district under the road layers at
+  // aerial distances, where a 24-bit depth buffer has limited precision.
+  m.material=surface.clone()
+  m.material.onBeforeCompile=surface.onBeforeCompile
+  m.material.customProgramCacheKey=surface.customProgramCacheKey
+  m.material.polygonOffset=true;m.material.polygonOffsetFactor=1;m.material.polygonOffsetUnits=1
+ }
  parent.add(m)
- m.castShadow=!['district','horizon','sea'].includes(name)&&!name.startsWith('stripe')
+ m.castShadow=!name.startsWith('blockR')&&!['district','horizon','sea'].includes(name)&&!name.startsWith('stripe')
  m.receiveShadow=true;return m
 }
 for(let name of Object.keys(models)){
